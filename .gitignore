@@ -1,11 +1,38 @@
-heatshrink
-test_heatshrink_dynamic
-test_heatshrink_static
+.config
 *.o
-*.od
-*.os
-*.a
-*.core
-*.dSYM
-*.exe
-benchmark_out/
+*.pyc
+*.orig
+
+# gtags
+GTAGS
+GRTAGS
+GPATH
+
+# emacs
+.dir-locals.el
+
+# emacs temp file suffixes
+*~
+.#*
+\#*#
+
+# eclipse setting
+.settings
+
+# clangd cache directory files
+.cache
+
+# MacOS directory files
+.DS_Store
+
+build
+sdkconfig
+sdkconfig.old
+
+TEST_LOGS
+log_ut_cmake
+
+
+.vscode/
+
+dependencies.lock

@@ -1,0 +1,71 @@
+name: Build and Release
+
+on:
+  push:
+    branches:
+      - "**"
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        idf-version:
+          ["release-v5.3", "release-v5.4", "release-v5.5", "release-v6.0"]
+      fail-fast: false
+    container: espressif/idf:${{ matrix.idf-version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: "recursive"
+
+      - name: Build test_apps
+        shell: bash
+        env:
+          IDF_CCACHE_ENABLE: 1
+        run: |
+          . $IDF_PATH/export.sh
+          pip install --upgrade idf-component-manager idf-build-apps
+          idf-build-apps build -p test_apps -vv --recursive \
+                                --build-dir "build_@t_@w" \
+                                --size-json-filename "size.json"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v6
+        with:
+          name: test_apps-build-idf-${{ matrix.idf-version }}
+          path: |
+            test_apps/**/build*/size.json
+            test_apps/**/build*/build_log.txt
+            test_apps/**/build*/*.bin
+            test_apps/**/build*/*.map
+            test_apps/**/build*/*.elf
+            test_apps/**/build*/flasher_args.json
+            test_apps/**/build*/flash_args
+            test_apps/**/build*/flash_project_args
+            test_apps/**/build*/config/sdkconfig.json
+            test_apps/**/build*/bootloader/*.bin
+            test_apps/**/build*/bootloader/*.elf
+            test_apps/**/build*/partition_table/*.bin
+            test_apps/**/build*/mmap_build/**/*.bin
+            test_apps/**/build*/**/*.bin
+          retention-days: 7
+          if-no-files-found: warn
+
+  upload_component:
+    name: Upload Component
+    needs: build
+    if: github.ref == 'refs/heads/esp/master'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: "recursive"
+
+      - name: Upload components to component service
+        uses: espressif/upload-components-ci-action@v1
+        with:
+          name: "heatshrink"
+          namespace: ${{ secrets.CI_IDF_COMPONENTS_NAMESPACE }}
+          api_token: ${{ secrets.CI_IDF_COMPONENTS_API_TOKEN }}

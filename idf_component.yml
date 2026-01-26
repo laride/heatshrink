@@ -1,0 +1,9 @@
+name: heatshrink
+version: 0.4.1~0
+license: "ISC"
+repository: "https://github.com/laride/heatshrink.git"
+issues: "https://github.com/laride/heatshrink/issues"
+description: "ESP-IDF component for heatshrink, a library for embedded compression."
+
+dependencies:
+  idf: ">=5"
