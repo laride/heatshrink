@@ -41,6 +41,18 @@ typedef enum {
     (HEATSHRINK_STATIC_LOOKAHEAD_BITS)
 #endif
 
+#if HEATSHRINK_SIMD_BACKREF_COPY
+#define HEATSHRINK_DECODER_WINDOW_ALIGNMENT_SLACK 15
+#define HEATSHRINK_DECODER_WINDOW_PADDING(BUF) ((BUF)->window_padding)
+#else
+#define HEATSHRINK_DECODER_WINDOW_ALIGNMENT_SLACK 0
+#define HEATSHRINK_DECODER_WINDOW_PADDING(BUF) 0
+#endif
+
+#define HEATSHRINK_DECODER_WINDOW_BUFFER(BUF) \
+    (&(BUF)->buffers[HEATSHRINK_DECODER_INPUT_BUFFER_SIZE(BUF) + \
+                     HEATSHRINK_DECODER_WINDOW_PADDING(BUF)])
+
 typedef struct {
     uint16_t input_size;        /* bytes in input buffer */
     uint16_t input_index;       /* offset to next unprocessed input byte */
@@ -49,7 +61,10 @@ typedef struct {
     uint16_t head_index;        /* head of window buffer */
     uint8_t state;              /* current state machine node */
     uint8_t current_byte;       /* current byte of input */
-    uint8_t bit_index;          /* current bit index */
+    uint8_t bit_index;          /* number of unread bits in current_byte (0..8) */
+#if HEATSHRINK_SIMD_BACKREF_COPY
+    uint8_t window_padding;     /* aligns the expansion window to 16 bytes */
+#endif
 
 #if HEATSHRINK_DYNAMIC_ALLOC
     /* Fields that are only used if dynamically allocated. */
@@ -62,7 +77,8 @@ typedef struct {
 #else
     /* Input buffer, then expansion window buffer */
     uint8_t buffers[(1 << HEATSHRINK_DECODER_WINDOW_BITS(_))
-        + HEATSHRINK_DECODER_INPUT_BUFFER_SIZE(_)];
+        + HEATSHRINK_DECODER_INPUT_BUFFER_SIZE(_)
+        + HEATSHRINK_DECODER_WINDOW_ALIGNMENT_SLACK];
 #endif
 } heatshrink_decoder;
 

@@ -12,11 +12,11 @@ jobs:
     strategy:
       matrix:
         idf-version:
-          ["release-v5.3", "release-v5.4", "release-v5.5", "release-v6.0"]
+          ["release-v5.3", "release-v5.4", "release-v5.5", "release-v6.0", "release-v6.1", "release-v6.2"]
       fail-fast: false
     container: espressif/idf:${{ matrix.idf-version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: "recursive"
 
@@ -26,13 +26,13 @@ jobs:
           IDF_CCACHE_ENABLE: 1
         run: |
           . $IDF_PATH/export.sh
-          pip install --upgrade idf-component-manager idf-build-apps
+          pip install --upgrade idf-build-apps
           idf-build-apps build -p test_apps -vv --recursive \
                                 --build-dir "build_@t_@w" \
                                 --size-json-filename "size.json"
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: test_apps-build-idf-${{ matrix.idf-version }}
           path: |
@@ -58,14 +58,15 @@ jobs:
     needs: build
     if: github.ref == 'refs/heads/esp/master'
     runs-on: ubuntu-latest
+    permissions:
+      id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: "recursive"
 
       - name: Upload components to component service
-        uses: espressif/upload-components-ci-action@v1
+        uses: espressif/upload-components-ci-action@v2
         with:
-          name: "heatshrink"
+          components: "heatshrink: ."
           namespace: ${{ secrets.CI_IDF_COMPONENTS_NAMESPACE }}
-          api_token: ${{ secrets.CI_IDF_COMPONENTS_API_TOKEN }}

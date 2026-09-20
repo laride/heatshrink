@@ -33,8 +33,8 @@ typedef enum {
 #define HEATSHRINK_ENCODER_INDEX(HSE) \
     ((HSE)->search_index)
 struct hs_index {
-    uint16_t size;
-    int16_t index[];
+    size_t size;
+    uint16_t index[];
 };
 #else
 #define HEATSHRINK_ENCODER_WINDOW_BITS(_) \
@@ -44,8 +44,8 @@ struct hs_index {
 #define HEATSHRINK_ENCODER_INDEX(HSE) \
     (&(HSE)->search_index)
 struct hs_index {
-    uint16_t size;
-    int16_t index[2 << HEATSHRINK_STATIC_WINDOW_BITS];
+    size_t size;
+    uint16_t index[2 << HEATSHRINK_STATIC_WINDOW_BITS];
 };
 #endif
 

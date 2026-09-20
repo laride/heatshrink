@@ -1,4 +1,8 @@
 .config
+/heatshrink
+*.od
+*.os
+*.a
 *.o
 *.pyc
 *.orig
@@ -25,7 +29,8 @@ GPATH
 # MacOS directory files
 .DS_Store
 
-build
+build/
+build_*/
 sdkconfig
 sdkconfig.old
 

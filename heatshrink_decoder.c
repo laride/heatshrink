@@ -28,6 +28,8 @@ static const char *state_names[] = {
     "backref_count_lsb",
     "yield_backref",
 };
+#define STATE_NAME(S) ((S) < sizeof(state_names) / sizeof(state_names[0]) \
+    ? state_names[(S)] : "invalid")
 #else
 #define LOG(...) /* no-op */
 #define ASSERT(X) /* no-op */
@@ -56,7 +58,8 @@ heatshrink_decoder *heatshrink_decoder_alloc(uint16_t input_buffer_size,
         (lookahead_sz2 >= window_sz2)) {
         return NULL;
     }
-    size_t buffers_sz = (1 << window_sz2) + input_buffer_size;
+    size_t buffers_sz = (1 << window_sz2) + input_buffer_size
+        + HEATSHRINK_DECODER_WINDOW_ALIGNMENT_SLACK;
     size_t sz = sizeof(heatshrink_decoder) + buffers_sz;
     heatshrink_decoder *hsd = HEATSHRINK_MALLOC(sz);
     if (hsd == NULL) { return NULL; }
@@ -70,7 +73,9 @@ heatshrink_decoder *heatshrink_decoder_alloc(uint16_t input_buffer_size,
 }
 
 void heatshrink_decoder_free(heatshrink_decoder *hsd) {
-    size_t buffers_sz = (1 << hsd->window_sz2) + hsd->input_buffer_size;
+    if (hsd == NULL) { return; }
+    size_t buffers_sz = (1 << hsd->window_sz2) + hsd->input_buffer_size
+        + HEATSHRINK_DECODER_WINDOW_ALIGNMENT_SLACK;
     size_t sz = sizeof(heatshrink_decoder) + buffers_sz;
     HEATSHRINK_FREE(hsd, sz);
     (void)sz;   /* may not be used by free */
@@ -80,7 +85,12 @@ void heatshrink_decoder_free(heatshrink_decoder *hsd) {
 void heatshrink_decoder_reset(heatshrink_decoder *hsd) {
     size_t buf_sz = 1 << HEATSHRINK_DECODER_WINDOW_BITS(hsd);
     size_t input_sz = HEATSHRINK_DECODER_INPUT_BUFFER_SIZE(hsd);
-    memset(hsd->buffers, 0, buf_sz + input_sz);
+#if HEATSHRINK_SIMD_BACKREF_COPY
+    hsd->window_padding = (uint8_t)(-(uintptr_t)(hsd->buffers + input_sz) & 15u);
+#endif
+    /* Only history is readable before sink supplies fresh input. */
+    memset(HEATSHRINK_DECODER_WINDOW_BUFFER(hsd), 0, buf_sz);
+    (void)input_sz;
     hsd->state = HSDS_TAG_BIT;
     hsd->input_size = 0;
     hsd->input_index = 0;
@@ -146,7 +156,7 @@ HSD_poll_res heatshrink_decoder_poll(heatshrink_decoder *hsd,
 
     while (1) {
         LOG("-- poll, state is %d (%s), input_size %d\n",
-            hsd->state, state_names[hsd->state], hsd->input_size);
+            hsd->state, STATE_NAME(hsd->state), hsd->input_size);
         uint8_t in_state = hsd->state;
         switch (in_state) {
         case HSDS_TAG_BIT:
@@ -205,7 +215,7 @@ static HSD_state st_yield_literal(heatshrink_decoder *hsd,
     if (*oi->output_size < oi->buf_size) {
         uint16_t byte = get_bits(hsd, 8);
         if (byte == NO_BITS) { return HSDS_YIELD_LITERAL; } /* out of input */
-        uint8_t *buf = &hsd->buffers[HEATSHRINK_DECODER_INPUT_BUFFER_SIZE(hsd)];
+        uint8_t *buf = HEATSHRINK_DECODER_WINDOW_BUFFER(hsd);
         uint16_t mask = (1 << HEATSHRINK_DECODER_WINDOW_BITS(hsd))  - 1;
         uint8_t c = byte & 0xFF;
         LOG("-- emitting literal byte 0x%02x ('%c')\n", c, isprint(c) ? c : '.');
@@ -265,12 +275,64 @@ static HSD_state st_yield_backref(heatshrink_decoder *hsd,
     if (count > 0) {
         size_t i = 0;
         if (hsd->output_count < count) count = hsd->output_count;
-        uint8_t *buf = &hsd->buffers[HEATSHRINK_DECODER_INPUT_BUFFER_SIZE(hsd)];
+        uint8_t *buf = HEATSHRINK_DECODER_WINDOW_BUFFER(hsd);
         uint16_t mask = (1 << HEATSHRINK_DECODER_WINDOW_BITS(hsd)) - 1;
         uint16_t neg_offset = hsd->output_index;
         LOG("-- emitting %zu bytes from -%u bytes back\n", count, neg_offset);
         ASSERT(neg_offset <= mask + 1);
         ASSERT(count <= (size_t)(1 << BACKREF_COUNT_BITS(hsd)));
+
+#if HEATSHRINK_FAST_BACKREF_COPY
+        /* No byte depends on newly produced data when offset >= COUNT.
+         * Physical window spans can still overlap after wrapping: stage
+         * through output before updating history. The byte loop handles
+         * references that repeat newly written bytes. */
+        size_t src = (hsd->head_index - neg_offset) & mask;
+        size_t dst = hsd->head_index & mask;
+        size_t window_size = (size_t)mask + 1;
+        /* Distance one repeats a single byte, even across the ring boundary. */
+        if (count >= 16 && neg_offset == 1) {
+            uint8_t c = buf[src];
+            size_t first = window_size - dst;
+            if (first > count) first = count;
+            memset(oi->buf + *oi->output_size, c, count);
+            memset(buf + dst, c, first);
+            memset(buf, c, count - first);
+            *oi->output_size += count;
+            hsd->head_index += count;
+            hsd->output_count -= count;
+            return hsd->output_count == 0 ? HSDS_TAG_BIT : HSDS_YIELD_BACKREF;
+        }
+        if (count >= 16 && neg_offset >= count &&
+            count <= window_size - src && count <= window_size - dst) {
+#if HEATSHRINK_SIMD_BACKREF_COPY && \
+    (defined(CONFIG_IDF_TARGET_ESP32S3) || defined(CONFIG_IDF_TARGET_ESP32P4) || \
+     defined(CONFIG_IDF_TARGET_ESP32S31))
+            extern void heatshrink_copy16_simd(uint8_t *dst_window,
+                uint8_t *dst_output, const uint8_t *src_window, size_t bytes);
+            size_t vector_bytes = count & ~(size_t)15;
+            if (vector_bytes >= 32 &&
+                ((((uintptr_t)(buf + src) | (uintptr_t)(buf + dst) |
+                    (uintptr_t)(oi->buf + *oi->output_size)) & 15) == 0)) {
+                heatshrink_copy16_simd(buf + dst,
+                    oi->buf + *oi->output_size, buf + src, vector_bytes);
+                memcpy(oi->buf + *oi->output_size + vector_bytes,
+                    buf + src + vector_bytes, count - vector_bytes);
+                memcpy(buf + dst + vector_bytes,
+                    oi->buf + *oi->output_size + vector_bytes,
+                    count - vector_bytes);
+            } else
+#endif
+            {
+                memcpy(oi->buf + *oi->output_size, buf + src, count);
+                memcpy(buf + dst, oi->buf + *oi->output_size, count);
+            }
+            *oi->output_size += count;
+            hsd->head_index += count;
+            hsd->output_count -= count;
+            return hsd->output_count == 0 ? HSDS_TAG_BIT : HSDS_YIELD_BACKREF;
+        }
+#endif
 
         for (i=0; i<count; i++) {
             uint8_t c = buf[(hsd->head_index - neg_offset) & mask];
@@ -285,53 +347,26 @@ static HSD_state st_yield_backref(heatshrink_decoder *hsd,
     return HSDS_YIELD_BACKREF;
 }
 
-/* Get the next COUNT bits from the input buffer, saving incremental progress.
- * Returns NO_BITS on end of input, or if more than 15 bits are requested. */
+/* Requests are 1..8 bits: at most one additional input byte is needed.
+ * Keep the remaining bit count directly, avoiding a ctz helper on RV32IMC. */
 static uint16_t get_bits(heatshrink_decoder *hsd, uint8_t count) {
-    uint16_t accumulator = 0;
-    int i = 0;
-    if (count > 15) { return NO_BITS; }
-    LOG("-- popping %u bit(s)\n", count);
-
-    /* If we aren't able to get COUNT bits, suspend immediately, because we
-     * don't track how many bits of COUNT we've accumulated before suspend. */
-    if (hsd->input_size == 0) {
-        if (hsd->bit_index < (1 << (count - 1))) { return NO_BITS; }
+    ASSERT(count >= 1 && count <= 8);
+    uint8_t available = hsd->bit_index;
+    if (count <= available) {
+        hsd->bit_index = available - count;
+        return (hsd->current_byte >> (available - count)) & ((1u << count) - 1u);
     }
-
-    for (i = 0; i < count; i++) {
-        if (hsd->bit_index == 0x00) {
-            if (hsd->input_size == 0) {
-                LOG("  -- out of bits, suspending w/ accumulator of %u (0x%02x)\n",
-                    accumulator, accumulator);
-                return NO_BITS;
-            }
-            hsd->current_byte = hsd->buffers[hsd->input_index++];
-            LOG("  -- pulled byte 0x%02x\n", hsd->current_byte);
-            if (hsd->input_index == hsd->input_size) {
-                hsd->input_index = 0; /* input is exhausted */
-                hsd->input_size = 0;
-            }
-            hsd->bit_index = 0x80;
-        }
-        accumulator <<= 1;
-        if (hsd->current_byte & hsd->bit_index) {
-            accumulator |= 0x01;
-            if (0) {
-                LOG("  -- got 1, accumulator 0x%04x, bit_index 0x%02x\n",
-                accumulator, hsd->bit_index);
-            }
-        } else {
-            if (0) {
-                LOG("  -- got 0, accumulator 0x%04x, bit_index 0x%02x\n",
-                accumulator, hsd->bit_index);
-            }
-        }
-        hsd->bit_index >>= 1;
+    /* Suspend atomically; the caller retries the entire request. */
+    if (hsd->input_size == 0) return NO_BITS;
+    count -= available;
+    uint16_t accumulator = (hsd->current_byte & ((1u << available) - 1u)) << count;
+    hsd->current_byte = hsd->buffers[hsd->input_index++];
+    if (hsd->input_index == hsd->input_size) {
+        hsd->input_index = 0;
+        hsd->input_size = 0;
     }
-
-    if (count > 1) { LOG("  -- accumulated %08x\n", accumulator); }
-    return accumulator;
+    hsd->bit_index = 8 - count;
+    return accumulator | (hsd->current_byte >> (8 - count));
 }
 
 HSD_finish_res heatshrink_decoder_finish(heatshrink_decoder *hsd) {

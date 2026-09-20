@@ -6,6 +6,7 @@
 #include <string.h>
 #include <fcntl.h>
 #include <getopt.h>
+#include <errno.h>
 
 #include "heatshrink_encoder.h"
 #include "heatshrink_decoder.h"
@@ -22,7 +23,6 @@
 #endif
 
 #if _WIN32
-#include <errno.h>
 #define HEATSHRINK_ERR(retval, ...) do { \
 fprintf(stderr, __VA_ARGS__); \
 fprintf(stderr, "Undefined error: %d\n", errno); \
@@ -201,6 +201,20 @@ static int handle_drop(io_handle *io, size_t size) {
     return 0;
 }
 
+/* Drain short writes before reusing the buffer or closing the descriptor. */
+static void handle_flush(io_handle *io) {
+    size_t offset = 0;
+    while (offset < io->fill) {
+        ssize_t written = write(io->fd, io->buf + offset, io->fill - offset);
+        if (written < 0 && errno == EINTR) continue;
+        if (written < 0) { HEATSHRINK_ERR(1, "write"); }
+        if (written == 0) { die("write made no progress"); }
+        offset += (size_t)written;
+        io->total += (size_t)written;
+    }
+    io->fill = 0;
+}
+
 /* Sink SIZE bytes from INPUT into the io handle. Returns the number of
  * bytes written, or -1 on error. */
 static ssize_t handle_sink(io_handle *io, size_t size, uint8_t *input) {
@@ -208,14 +222,7 @@ static ssize_t handle_sink(io_handle *io, size_t size, uint8_t *input) {
     if (size > io->size) { return -1; }
     if (io->mode != IO_WRITE) { return -1; }
 
-    if (io->fill + size > io->size) {
-        ssize_t written = write(io->fd, io->buf, io->fill);
-        LOG("@ flushing %zd, wrote %zd\n", io->fill, written);
-        io->total += written;
-        if (written == -1) { HEATSHRINK_ERR(1, "write"); }
-        memmove(io->buf, &io->buf[written], io->fill - written);
-        io->fill -= written;
-    }
+    if (size > io->size - io->fill) handle_flush(io);
     memcpy(&io->buf[io->fill], input, size);
     io->fill += size;
     return size;
@@ -223,12 +230,7 @@ static ssize_t handle_sink(io_handle *io, size_t size, uint8_t *input) {
 
 static void handle_close(io_handle *io) {
     if (io->fd != -1) {
-        if (io->mode == IO_WRITE) {
-            ssize_t written = write(io->fd, io->buf, io->fill);
-            io->total += written;
-            LOG("@ close: flushing %zd, wrote %zd\n", io->fill, written);
-            if (written == -1) { HEATSHRINK_ERR(1, "write"); }
-        }
+        if (io->mode == IO_WRITE) handle_flush(io);
         close(io->fd);
         io->fd = -1;
     }
@@ -279,9 +281,9 @@ static int encoder_sink_read(config *cfg, heatshrink_encoder *hse,
 
 static int encode(config *cfg) {
     uint8_t window_sz2 = cfg->window_sz2;
-    size_t window_sz = 1 << window_sz2; 
     heatshrink_encoder *hse = heatshrink_encoder_alloc(window_sz2, cfg->lookahead_sz2);
     if (hse == NULL) { die("failed to init encoder: bad settings"); }
+    size_t window_sz = (size_t)1 << window_sz2;
     ssize_t read_sz = 0;
     io_handle *in = cfg->in;
 
@@ -347,11 +349,11 @@ static int decoder_sink_read(config *cfg, heatshrink_decoder *hsd,
 
 static int decode(config *cfg) {
     uint8_t window_sz2 = cfg->window_sz2;
-    size_t window_sz = 1 << window_sz2;
     size_t ibs = cfg->decoder_input_buffer_size;
     heatshrink_decoder *hsd = heatshrink_decoder_alloc(ibs,
         window_sz2, cfg->lookahead_sz2);
     if (hsd == NULL) { die("failed to init decoder"); }
+    size_t window_sz = (size_t)1 << window_sz2;
 
     ssize_t read_sz = 0;
 
@@ -413,9 +415,18 @@ static void proc_args(config *cfg, int argc, char **argv) {
             cfg->cmd = OP_ENC; break;
         case 'd':               /* decode */
             cfg->cmd = OP_DEC; break;
-        case 'i':               /* input buffer size */
-            cfg->decoder_input_buffer_size = atoi(optarg);
+        case 'i': {             /* input buffer size */
+            /* The decoder stores this size in 16 bits. */
+            char *end = NULL;
+            errno = 0;
+            unsigned long ibs = strtoul(optarg, &end, 10);
+            if (errno != 0 || end == optarg || *end != '\0' ||
+                optarg[0] == '-' || ibs == 0 || ibs > UINT16_MAX) {
+                die("-i must be 1..65535");
+            }
+            cfg->decoder_input_buffer_size = ibs;
             break;
+        }
         case 'w':               /* window bits */
             cfg->window_sz2 = atoi(optarg);
             break;

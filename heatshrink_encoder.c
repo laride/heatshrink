@@ -34,6 +34,8 @@ static const char *state_names[] = {
     "flush_bits",
     "done",
 };
+#define STATE_NAME(S) ((S) < sizeof(state_names) / sizeof(state_names[0]) \
+    ? state_names[(S)] : "invalid")
 #else
 #define LOG(...) /* no-op */
 #define ASSERT(X) /* no-op */
@@ -104,6 +106,7 @@ heatshrink_encoder *heatshrink_encoder_alloc(uint8_t window_sz2,
 }
 
 void heatshrink_encoder_free(heatshrink_encoder *hse) {
+    if (hse == NULL) { return; }
     size_t buf_sz = (2 << HEATSHRINK_ENCODER_WINDOW_BITS(hse));
 #if HEATSHRINK_USE_INDEX
     size_t index_sz = sizeof(struct hs_index) + hse->search_index->size;
@@ -116,7 +119,8 @@ void heatshrink_encoder_free(heatshrink_encoder *hse) {
 #endif
 
 void heatshrink_encoder_reset(heatshrink_encoder *hse) {
-    size_t buf_sz = (2 << HEATSHRINK_ENCODER_WINDOW_BITS(hse));
+    /* Input is overwritten by sink before indexing or matching reads it. */
+    size_t buf_sz = (1 << HEATSHRINK_ENCODER_WINDOW_BITS(hse));
     memset(hse->buffer, 0, buf_sz);
     hse->input_size = 0;
     hse->state = HSES_NOT_FULL;
@@ -205,7 +209,7 @@ HSE_poll_res heatshrink_encoder_poll(heatshrink_encoder *hse,
 
     while (1) {
         LOG("-- polling, state %u (%s), flags 0x%02x\n",
-            hse->state, state_names[hse->state], hse->flags);
+            hse->state, STATE_NAME(hse->state), hse->flags);
 
         uint8_t in_state = hse->state;
         switch (in_state) {
@@ -235,10 +239,12 @@ HSE_poll_res heatshrink_encoder_poll(heatshrink_encoder *hse,
             break;
         case HSES_FLUSH_BITS:
             hse->state = st_flush_bit_buffer(hse, &oi);
+            /* The final byte stays pending until there is room for it. */
+            return hse->state == HSES_DONE ? HSER_POLL_EMPTY : HSER_POLL_MORE;
         case HSES_DONE:
             return HSER_POLL_EMPTY;
         default:
-            LOG("-- bad state %s\n", state_names[hse->state]);
+            LOG("-- bad state %u\n", hse->state);
             return HSER_POLL_ERROR_MISUSE;
         }
 
@@ -402,37 +408,40 @@ static uint16_t get_lookahead_size(heatshrink_encoder *hse) {
 static void do_indexing(heatshrink_encoder *hse) {
 #if HEATSHRINK_USE_INDEX
     /* Build an index array I that contains flattened linked lists
-     * for the previous instances of every byte in the buffer.
-     * 
-     * For example, if buf[200] == 'x', then index[200] will either
-     * be an offset i such that buf[i] == 'x', or a negative offset
-     * to indicate end-of-list. This significantly speeds up matching,
-     * while only using sizeof(uint16_t)*sizeof(buffer) bytes of RAM.
+     * of earlier positions whose first two bytes hash alike.
      *
-     * Future optimization options:
-     * 1. Since any negative value represents end-of-list, the other
-     *    15 bits could be used to improve the index dynamically.
-     *    
-     * 2. Likewise, the last lookahead_sz bytes of the index will
-     *    not be usable, so temporary data could be stored there to
-     *    dynamically improve the index.
-     * */
+     * For example, index[200] is either an offset i < 200 such that
+     * hash(buf[i], buf[i+1]) == hash(buf[200], buf[201]), or UINT16_MAX
+     * to indicate end-of-list. Only sizeof(uint16_t)*sizeof(buffer)
+     * bytes of RAM are used.
+     *
+     * Every useful match is at least two bytes long (see break_even_point
+     * in find_longest_match), so no candidate is lost, and the lists keep
+     * descending order: without HEATSHRINK_MATCH_SEARCH_LIMIT the chosen
+     * match is the same as with one-byte lists. Hash collisions are
+     * rejected by the matcher.
+     *
+     * The last byte cannot start a useful match and has no following
+     * byte to hash, so it terminates its own list. */
     struct hs_index *hsi = HEATSHRINK_ENCODER_INDEX(hse);
-    int16_t last[256];
+    uint16_t last[256];
     memset(last, 0xFF, sizeof(last));
 
     uint8_t * const data = hse->buffer;
-    int16_t * const index = hsi->index;
+    uint16_t * const index = hsi->index;
 
     const uint16_t input_offset = get_input_offset(hse);
-    const uint16_t end = input_offset + hse->input_size;
+    /* W=15 fills the 65536-byte buffer; a uint16_t end would wrap to 0. */
+    const uint32_t end = (uint32_t)input_offset + hse->input_size;
 
-    for (uint16_t i=0; i<end; i++) {
-        uint8_t v = data[i];
-        int16_t lv = last[v];
+    for (uint32_t i=0; i<end - 1; i++) {
+        uint32_t pair = ((uint32_t)data[i] << 8) | data[i + 1];
+        uint8_t v = (uint8_t)((pair * 40503u) >> 8);
+        uint16_t lv = last[v];
         index[i] = lv;
         last[v] = i;
     }
+    index[end - 1] = UINT16_MAX;
 #else
     (void)hse;
 #endif
@@ -445,6 +454,22 @@ static int is_finishing(heatshrink_encoder *hse) {
 static int can_take_byte(output_info *oi) {
     return *oi->output_size < oi->buf_size;
 }
+
+#if HEATSHRINK_FAST_MATCH
+/* A last-byte probe avoids most full-block comparisons on random input.
+ * Repeated input can then use the platform's optimized memcmp implementation
+ * to accept the common full-length match in one call. */
+static uint16_t match_length_fast(const uint8_t *candidate,
+                                  const uint8_t *needle, uint16_t maxlen) {
+    if (maxlen >= 16 && candidate[maxlen - 1] == needle[maxlen - 1] &&
+        memcmp(candidate, needle, maxlen) == 0) {
+        return maxlen;
+    }
+    uint16_t len = 1; /* The index or caller has already checked byte 0. */
+    while (len < maxlen && candidate[len] == needle[len]) len++;
+    return len;
+}
+#endif
 
 /* Return the longest match for the bytes at buf[end:end+maxlen] between
  * buf[start] and buf[end-1]. If no match is found, return -1. */
@@ -461,23 +486,33 @@ static uint16_t find_longest_match(heatshrink_encoder *hse, uint16_t start,
     uint8_t * const needlepoint = &buf[end];
 #if HEATSHRINK_USE_INDEX
     struct hs_index *hsi = HEATSHRINK_ENCODER_INDEX(hse);
-    int16_t pos = hsi->index[end];
+    uint16_t pos = hsi->index[end];
+#if HEATSHRINK_MATCH_SEARCH_LIMIT > 0
+    uint32_t checked = 0;
+#endif
 
-    while (pos - (int16_t)start >= 0) {
+    while (pos != UINT16_MAX && pos >= start) {
+#if HEATSHRINK_MATCH_SEARCH_LIMIT > 0
+        if (checked++ >= HEATSHRINK_MATCH_SEARCH_LIMIT) break;
+#endif
         uint8_t * const pospoint = &buf[pos];
         len = 0;
 
         /* Only check matches that will potentially beat the current maxlen.
-         * This is redundant with the index if match_maxlen is 0, but the
-         * added branch overhead to check if it == 0 seems to be worse. */
-        if (pospoint[match_maxlen] != needlepoint[match_maxlen]) {
+         * The first byte also rejects index hash collisions. */
+        if (pospoint[match_maxlen] != needlepoint[match_maxlen] ||
+            pospoint[0] != needlepoint[0]) {
             pos = hsi->index[pos];
             continue;
         }
 
+#if HEATSHRINK_FAST_MATCH
+        len = match_length_fast(pospoint, needlepoint, maxlen);
+#else
         for (len = 1; len < maxlen; len++) {
             if (pospoint[len] != needlepoint[len]) break;
         }
+#endif
 
         if (len > match_maxlen) {
             match_maxlen = len;
@@ -487,10 +522,20 @@ static uint16_t find_longest_match(heatshrink_encoder *hse, uint16_t start,
         pos = hsi->index[pos];
     }
 #else    
-    for (int16_t pos=end - 1; pos - (int16_t)start >= 0; pos--) {
+#if HEATSHRINK_MATCH_SEARCH_LIMIT > 0
+    uint32_t checked = 0;
+#endif
+    for (uint32_t scan=end; scan > start; ) {
+#if HEATSHRINK_MATCH_SEARCH_LIMIT > 0
+        if (checked++ >= HEATSHRINK_MATCH_SEARCH_LIMIT) break;
+#endif
+        uint16_t pos = (uint16_t)--scan;
         uint8_t * const pospoint = &buf[pos];
         if ((pospoint[match_maxlen] == needlepoint[match_maxlen])
             && (*pospoint == *needlepoint)) {
+#if HEATSHRINK_FAST_MATCH
+            len = match_length_fast(pospoint, needlepoint, maxlen);
+#else
             for (len=1; len<maxlen; len++) {
                 if (0) {
                     LOG("  --> cmp buf[%d] == 0x%02x against %02x (start %u)\n",
@@ -498,6 +543,7 @@ static uint16_t find_longest_match(heatshrink_encoder *hse, uint16_t start,
                 }
                 if (pospoint[len] != needlepoint[len]) { break; }
             }
+#endif
             if (len > match_maxlen) {
                 match_maxlen = len;
                 match_index = pos;
@@ -556,6 +602,34 @@ static void push_bits(heatshrink_encoder *hse, uint8_t count, uint8_t bits,
     if (count == 8 && hse->bit_index == 0x80) {
         oi->buf[(*oi->output_size)++] = bits;
     } else {
+#if HEATSHRINK_FAST_BIT_WRITER
+        /* bit_index is one-hot: 0x80 means eight vacant bits, 0x01 one.
+         * Keep this legacy state representation so a poll can resume after
+         * any output-buffer boundary without an extra bit buffer. */
+        if (count == 1) {
+            if (bits & 1u) hse->current_byte |= hse->bit_index;
+            hse->bit_index >>= 1;
+        } else {
+            uint8_t space = (uint8_t)(__builtin_ctz((unsigned)hse->bit_index) + 1);
+            uint8_t payload = (uint8_t)(bits & ((1u << count) - 1u));
+            if (count <= space) {
+                hse->current_byte |= (uint8_t)(payload << (space - count));
+                hse->bit_index >>= count;
+            } else {
+                uint8_t rem = count - space;
+                hse->current_byte |= (uint8_t)(payload >> rem);
+                oi->buf[(*oi->output_size)++] = hse->current_byte;
+                hse->current_byte = (uint8_t)((payload & ((1u << rem) - 1u)) << (8 - rem));
+                hse->bit_index = (uint8_t)(0x80u >> rem);
+                return;
+            }
+        }
+        if (hse->bit_index == 0) {
+            hse->bit_index = 0x80;
+            oi->buf[(*oi->output_size)++] = hse->current_byte;
+            hse->current_byte = 0;
+        }
+#else
         for (int i=count - 1; i>=0; i--) {
             bool bit = bits & (1 << i);
             if (bit) { hse->current_byte |= hse->bit_index; }
@@ -571,6 +645,7 @@ static void push_bits(heatshrink_encoder *hse, uint8_t count, uint8_t bits,
                 hse->current_byte = 0x00;
             }
         }
+#endif
     }
 }
 
