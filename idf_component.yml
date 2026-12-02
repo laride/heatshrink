@@ -1,5 +1,5 @@
 name: heatshrink
-version: 0.4.1~0
+version: 0.5.0+upstream.0.4.1
 license: "ISC"
 repository: "https://github.com/laride/heatshrink.git"
 issues: "https://github.com/laride/heatshrink/issues"

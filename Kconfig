@@ -45,6 +45,58 @@ menu "Heatshrink Configuration"
         default y
         help
              Use an index to speed up compression at the cost of memory usage.
-             Adds 2^(window_size+1) bytes to memory usage.
+             Adds 2^(window_size+2) bytes for the index array, plus its
+             small header. For example, W=8 adds 1024 bytes.
+
+    config HEATSHRINK_FAST_MATCH
+        bool "Probe long encoder matches with memcmp"
+        default n
+        help
+            Uses memcmp for likely full-length matches before the byte loop.
+            This trades code size and extra probes for speed on repetitive
+            input without adding working RAM.
+
+    config HEATSHRINK_FAST_BIT_WRITER
+        bool "Use arithmetic encoder bit packing"
+        default y
+        help
+            Packs up to eight bits with shifts instead of iterating over
+            each bit. The output format and encoder state size are unchanged.
+
+    config HEATSHRINK_MATCH_SEARCH_LIMIT
+        int "Maximum encoder match candidates per position (0 = exhaustive)"
+        default 0
+        range 0 65535
+        help
+            Limits how many previous positions are checked before emitting
+            the best match found so far. A small value can reduce encoding
+            time when many candidates exist, but can increase compressed
+            size. The stream format and decoder are unchanged. No extra
+            buffer is allocated. Zero retains exhaustive search.
+
+    config HEATSHRINK_FAST_BACKREF_COPY
+        bool "Use bulk copies for non-overlapping decoder back-references"
+        default y
+        help
+            Speeds up sufficiently long back-references without increasing
+            the decoder state allocation.
+            Distance-one runs use bulk fill. Other short or self-repeating
+            references retain the original byte loop.
+
+    config HEATSHRINK_SIMD_BACKREF_COPY
+        bool "Use target SIMD for aligned decoder back-references"
+        depends on HEATSHRINK_FAST_BACKREF_COPY && (IDF_TARGET_ESP32S3 || IDF_TARGET_ESP32P4 || IDF_TARGET_ESP32S31)
+        default n
+        help
+            Uses ESP32-S3 PIE or ESP32-P4/ESP32-S31 PIE for aligned, non-overlapping
+            copies of at least 32 bytes. Other copies use the portable path.
+            The expansion window is aligned within its allocation using 15
+            extra buffer bytes. The padding field fits in existing dynamic
+            state padding on these 32-bit targets. Static state grows by 16
+            bytes. The caller's output and both window spans must also be
+            aligned at the copy. This option adds code size.
+
+            The PIE copy uses vector registers. **DO NOT call the decoder
+            from an ISR when this option is enabled**.
 
 endmenu

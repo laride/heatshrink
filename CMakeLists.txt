@@ -1,11 +1,11 @@
-idf_component_register(SRCS "heatshrink_encoder.c" "heatshrink_decoder.c"
+set(heatshrink_sources "heatshrink_encoder.c" "heatshrink_decoder.c")
+if(CONFIG_HEATSHRINK_SIMD_BACKREF_COPY)
+    if(CONFIG_IDF_TARGET_ESP32S3)
+        list(APPEND heatshrink_sources "heatshrink_copy_s3.S")
+    elseif(CONFIG_IDF_TARGET_ESP32P4 OR CONFIG_IDF_TARGET_ESP32S31)
+        list(APPEND heatshrink_sources "heatshrink_copy_p4.S")
+    endif()
+endif()
+
+idf_component_register(SRCS ${heatshrink_sources}
                         INCLUDE_DIRS "include")
-
-# heatshrink_encoder.c:237:24: warning: this statement may fall through [-Wimplicit-fallthrough=]
-#   237 |             hse->state = st_flush_bit_buffer(hse, &oi);
-#       |             ~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-# heatshrink_encoder.c:238:9: note: here
-#   238 |         case HSES_DONE:
-#       |         ^~~~
-
-set_source_files_properties("heatshrink_encoder.c" PROPERTIES COMPILE_OPTIONS "-Wno-implicit-fallthrough")
